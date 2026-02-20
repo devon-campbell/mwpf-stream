@@ -33,7 +33,7 @@ use mwpf_stream::graph_piece::*;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    if args.len() >= 4 && args[1] == "--generate" {
+    if args.len() >= 5 && args[1] == "--generate" {
         // --generate d=<N> <out0.json> <out1.json>
         let d: usize = args[2]
             .strip_prefix("d=")
@@ -43,24 +43,29 @@ fn main() {
         let out0 = &args[3];
         let out1 = &args[4];
 
-        eprintln!("Generating d={} surface code ({}×{}×{}) and partitioning...", d, d, d, 2 * d);
-        let w = 1.0_f64; // uniform weight; adjust as needed
+        eprintln!(
+            "Generating d={} surface code ({}×{}×{}) and partitioning...",
+            d, d, d, 2 * d
+        );
+        let w = 1.0_f64;
         let (p0, p1) = partition_surface_code(d, w);
 
         fs::write(out0, p0.to_json().unwrap()).expect("Failed to write piece 0");
         fs::write(out1, p1.to_json().unwrap()).expect("Failed to write piece 1");
         eprintln!("Wrote {} and {}", out0, out1);
         eprintln!(
-            "  Piece 0: {} vertices, {} edges, {} boundary vertices",
+            "  Piece 0: {} vertices, {} edges, {} boundary, {} remotes",
             p0.internal_vertices,
             p0.hyperedges.len(),
-            p0.boundary_vertices.len()
+            p0.boundary_vertices.len(),
+            p0.remote_count
         );
         eprintln!(
-            "  Piece 1: {} vertices, {} edges, {} boundary vertices",
+            "  Piece 1: {} vertices, {} edges, {} boundary, {} remotes",
             p1.internal_vertices,
             p1.hyperedges.len(),
-            p1.boundary_vertices.len()
+            p1.boundary_vertices.len(),
+            p1.remote_count
         );
         return;
     }
@@ -68,7 +73,10 @@ fn main() {
     if args.len() < 4 {
         eprintln!("Usage:");
         eprintln!("  {} <input.dem> <output0.json> <output1.json>", args[0]);
-        eprintln!("  {} --generate d=<N> <output0.json> <output1.json>", args[0]);
+        eprintln!(
+            "  {} --generate d=<N> <output0.json> <output1.json>",
+            args[0]
+        );
         std::process::exit(1);
     }
 
@@ -125,7 +133,6 @@ fn parse_dem(path: &str) -> (HashSet<usize>, HashMap<usize, Vec<f64>>, Vec<DemHy
         }
 
         if line.starts_with("error(") {
-            // error(0.001) D0 D3 L0
             let paren_end = line.find(')').unwrap();
             let prob: f64 = line[6..paren_end].parse().unwrap_or(0.001);
             let weight = if prob > 0.0 && prob < 1.0 {
@@ -152,7 +159,6 @@ fn parse_dem(path: &str) -> (HashSet<usize>, HashMap<usize, Vec<f64>>, Vec<DemHy
                 });
             }
         } else if line.starts_with("detector(") {
-            // detector(1, 2, 3) D5
             let paren_end = line.find(')').unwrap();
             let coord_str = &line[9..paren_end];
             let c: Vec<f64> = coord_str
@@ -179,7 +185,6 @@ fn assign_time_layers(
     let mut layers = HashMap::new();
 
     if coords.len() >= detectors.len() / 2 {
-        // Use last coordinate as time.
         let mut time_vals: Vec<f64> = coords.values().filter_map(|c| c.last().copied()).collect();
         time_vals.sort_by(|a, b| a.partial_cmp(b).unwrap());
         time_vals.dedup();
@@ -195,12 +200,10 @@ fn assign_time_layers(
                 layers.insert(det, time_to_layer[&t.to_bits()]);
             }
         }
-        // Detectors without coords get assigned to layer 0.
         for &det in detectors {
             layers.entry(det).or_insert(0);
         }
     } else {
-        // No coordinates: assign sequentially.
         let mut sorted: Vec<usize> = detectors.iter().copied().collect();
         sorted.sort();
         for (i, det) in sorted.iter().enumerate() {
@@ -212,6 +215,10 @@ fn assign_time_layers(
 }
 
 /// Partition the DEM graph at the given time split point.
+///
+/// Piece 0 gets detectors with `t <= t_split`, piece 1 gets `t > t_split`.
+/// Cross-boundary edges are placed in piece 1 with `External(0, ...)` refs,
+/// where remote_index=0 refers to piece 0 (resolved at runtime).
 fn partition_dem_graph(
     _detectors: &HashSet<usize>,
     time_layers: &HashMap<usize, usize>,
@@ -255,13 +262,13 @@ fn partition_dem_graph(
     let boundary1: Vec<usize> = sorted_dets
         .iter()
         .filter(|d| time_layers[d] == t_split + 1)
-        .map(|d| piece1_map.get(d).copied().unwrap_or(0))
-        .filter(|_| true)
+        .filter_map(|d| piece1_map.get(d).copied())
         .collect();
 
     // Build hyperedges for each piece.
     let mut edges0: Vec<Hyperedge> = Vec::new();
     let mut edges1: Vec<Hyperedge> = Vec::new();
+    let mut piece1_has_cross_boundary = false;
 
     for he in hyperedges {
         let pieces: HashSet<usize> = he.detectors.iter().map(|d| det_to_piece[d]).collect();
@@ -285,7 +292,9 @@ fn partition_dem_graph(
                 edges1.push(edge);
             }
         } else {
-            // Cross-boundary: place in piece 1, piece 0 endpoints as External.
+            // Cross-boundary: place in piece 1.
+            // remote_index=0 refers to piece 0 (the only remote neighbor).
+            piece1_has_cross_boundary = true;
             let verts: Vec<VertexRef> = he
                 .detectors
                 .iter()
@@ -293,7 +302,7 @@ fn partition_dem_graph(
                     if det_to_piece[d] == 1 {
                         VertexRef::Internal(piece1_map[d])
                     } else {
-                        VertexRef::External(0, piece0_map[d])
+                        VertexRef::External(0, piece0_map[d]) // remote_index=0
                     }
                 })
                 .collect();
@@ -304,19 +313,29 @@ fn partition_dem_graph(
         }
     }
 
-    let p0 = GraphPiece {
-        piece_id: 0,
-        internal_vertices: piece0_map.len(),
-        boundary_vertices: boundary0,
-        hyperedges: edges0,
-    };
+    // Piece 0: no external references → remote_count = 0
+    let p0 = GraphPiece::new(
+        0,
+        piece0_map.len(),
+        boundary0,
+        edges0,
+        0,
+    );
 
-    let p1 = GraphPiece {
-        piece_id: 1,
-        internal_vertices: piece1_map.len(),
-        boundary_vertices: boundary1,
-        hyperedges: edges1,
-    };
+    // Piece 1: if it has cross-boundary edges, remote_count = 1 (piece 0)
+    let remote_count_1 = if piece1_has_cross_boundary { 1 } else { 0 };
+    let mut p1 = GraphPiece::new(
+        1,
+        piece1_map.len(),
+        boundary1,
+        edges1,
+        remote_count_1,
+    );
+
+    // In this offline tool, immediately resolve the remote slot.
+    if remote_count_1 > 0 {
+        p1.resolve_remote(0, 0); // remote[0] → piece_id 0
+    }
 
     (p0, p1)
 }
